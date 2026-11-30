@@ -238,6 +238,8 @@ PAGE = r"""<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>IRIS Family Dashboard</title>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
 <style>
   :root{
     --bg:#0e1420;--surface:#151d2a;--surface2:#1d2838;--surface3:#243247;--line:#2a3650;
@@ -348,6 +350,15 @@ PAGE = r"""<!doctype html>
   @media(max-width:480px){.form-grid{grid-template-columns:1fr}.hero{flex-direction:column;text-align:center}}
   .empty{color:var(--muted);font-size:14px;text-align:center;padding:34px;border:1px dashed var(--line);border-radius:13px}
   .foot-note{color:var(--faint);font-size:12px;margin-top:26px;text-align:center}
+  /* ---- live location map ---- */
+  .mapcard{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;margin-top:14px}
+  .maphead{display:flex;align-items:center;justify-content:space-between;padding:14px 18px 12px;font-family:var(--display);font-weight:600;font-size:14px}
+  .maphead .maptag{font-size:10px;font-weight:700;letter-spacing:.05em;color:var(--warn)}
+  #map{height:300px;width:100%;background:var(--surface2);z-index:0}
+  .mapfoot{padding:11px 18px;font-size:12.5px;color:var(--muted);border-top:1px solid var(--line)}
+  .leaflet-container{background:var(--surface2)!important;font-family:var(--sans)}
+  .iris-marker{width:16px;height:16px;border-radius:50%;background:var(--accent);border:3px solid #052e2a;
+    box-shadow:0 0 0 4px var(--accent-dim),0 0 16px 3px rgba(45,212,191,.55)}
 </style>
 </head>
 <body>
@@ -400,6 +411,11 @@ PAGE = r"""<!doctype html>
       <div class="tile"><div class="tico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2.2"/></svg></div><div><div class="k">Camera</div><div class="v" id="tCamera"><span class="dot" style="background:var(--faint)"></span>&hellip;</div></div></div>
       <div class="tile"><div class="tico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.4" fill="currentColor" stroke="none"/></svg></div><div><div class="k">Recording</div><div class="v" id="tRecording"><span class="dot" style="background:var(--faint)"></span>&hellip;</div></div></div>
       <div class="tile"><div class="tico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s7-5.6 7-11a7 7 0 1 0-14 0c0 5.4 7 11 7 11z"/><circle cx="12" cy="10" r="2.5"/></svg></div><div><div class="k">Location <span id="tLocTag" style="font-size:9px">&mdash;</span></div><div class="v mono" id="tLocation" style="font-size:12.5px">&mdash;</div></div></div>
+    </div>
+    <div class="mapcard">
+      <div class="maphead"><span>Live location</span><span class="maptag" id="mapTag">&mdash;</span></div>
+      <div id="map"></div>
+      <div class="mapfoot" id="mapFoot">Waiting for a location fix&hellip;</div>
     </div>
     <div class="block"><h3>How this works</h3>
       <div class="sub">If your family member holds the emergency button, IRIS emails the contacts on the next tab &mdash; with their live location &mdash; and reads the alert out loud. You can add or change contacts whenever the device is in setup mode.</div></div>
@@ -634,6 +650,23 @@ PAGE = r"""<!doctype html>
   // ---- live device status (Overview tiles + edit lock) ----
   var statusTimer=null;
   function dot(color){ return '<span class="dot" style="background:'+color+'"></span>'; }
+  var _map=null,_marker=null;
+  function updateMap(loc){
+    var foot=$("#mapFoot");
+    if(typeof L==="undefined"){ if(foot) foot.textContent="Map needs an internet connection to load."; return; }
+    try{
+      if(!_map){
+        _map=L.map("map",{zoomControl:true}).setView([loc.lat,loc.lon],15);
+        L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:19,attribution:"&copy; OpenStreetMap"}).addTo(_map);
+        var ico=L.divIcon({className:"",html:'<div class="iris-marker"></div>',iconSize:[16,16],iconAnchor:[8,8]});
+        _marker=L.marker([loc.lat,loc.lon],{icon:ico}).addTo(_map);
+      } else {
+        _marker.setLatLng([loc.lat,loc.lon]); _map.panTo([loc.lat,loc.lon],{animate:true});
+      }
+      setTimeout(function(){ try{_map.invalidateSize();}catch(e){} },120);
+      if(foot) foot.textContent="Centered on "+loc.lat.toFixed(5)+", "+loc.lon.toFixed(5)+" · accuracy ±"+Math.round(loc.accuracy)+" m";
+    }catch(e){}
+  }
   function applyStatus(s){
     var fresh = s && s.updated && (Date.now()/1000 - s.updated < 8);
     var hero=$("#hero");
@@ -659,6 +692,9 @@ PAGE = r"""<!doctype html>
       $("#tLocation").textContent = loc.lat.toFixed(5)+", "+loc.lon.toFixed(5)+" (±"+Math.round(loc.accuracy)+"m)";
       $("#tLocTag").textContent = loc.live ? "GPS" : "MOCK";
       $("#tLocTag").style.color = loc.live ? "var(--ok)" : "var(--warn)";
+      $("#mapTag").textContent = loc.live ? "LIVE GPS" : "MOCK";
+      $("#mapTag").style.color = loc.live ? "var(--ok)" : "var(--warn)";
+      updateMap(loc);
     } else {
       $("#tLocation").textContent = fresh ? "no GPS fix" : "—";
       $("#tLocTag").textContent = "—"; $("#tLocTag").style.color = "var(--faint)";
