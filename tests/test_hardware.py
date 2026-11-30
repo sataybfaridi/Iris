@@ -52,11 +52,12 @@ class HardwareDriverTests(unittest.IsolatedAsyncioTestCase):
                 hardware.CAMERA_BUTTON_GPIO,
                 hardware.VOLUME_UP_BUTTON_GPIO,
                 hardware.VOLUME_DOWN_BUTTON_GPIO,
+                hardware.EMERGENCY_BUTTON_GPIO,
             ],
         )
         self.assertEqual(
             [device.pull_up for device in created_buttons],
-            [True, True, True, True],
+            [True, True, True, True, True],
         )
         peripherals.location.apply_nmea_for_tests(
             "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47"

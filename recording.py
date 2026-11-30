@@ -54,7 +54,7 @@ FPS = 30  # frames per second to record
 _lock = threading.Lock()
 _state = {
     "recording": False, "trigger": "", "started": 0.0,
-    "proc": None, "path": None, "mock": False,
+    "proc": None, "cam_proc": None, "path": None, "mock": False,
 }
  
  
@@ -142,6 +142,37 @@ def _detect_mac_mic(ffmpeg: str):
     return _mac_mic_cache
  
  
+def _pi_camera_cmd() -> "str | None":
+    """The Pi's native CSI-camera recorder: rpicam-vid (Pi OS Bookworm) or the
+    older libcamera-vid (Bullseye). Returns the command name, or None when
+    neither exists -- e.g. a laptop, or a USB-webcam Pi, where we fall back to
+    the ffmpeg v4l2 path instead."""
+    for cmd in ("rpicam-vid", "libcamera-vid"):
+        if shutil.which(cmd):
+            return cmd
+    return None
+
+
+def _detect_alsa_mic() -> str:
+    """Find the ALSA capture device for the I2S mic. IRIS_ALSA_DEV overrides it;
+    otherwise parse `arecord -l` for the first capture card and use
+    plughw:<card>,<device>. Falls back to 'default'."""
+    override = os.getenv("IRIS_ALSA_DEV")
+    if override:
+        return override
+    try:
+        out = subprocess.run(
+            ["arecord", "-l"], capture_output=True, text=True, timeout=5
+        ).stdout
+        # e.g. "card 2: sndrpii2scard [...], device 0: ..."
+        match = re.search(r"card (\d+):.*?device (\d+):", out)
+        if match:
+            return f"plughw:{match.group(1)},{match.group(2)}"
+    except Exception:
+        pass
+    return "default"
+
+
 def _ffmpeg_command(path: Path, ffmpeg: str) -> list:
     """Build the ffmpeg command that grabs camera + mic into an mp4 with audio.
     The capture inputs differ by operating system."""
@@ -190,26 +221,54 @@ def start_recording(trigger: str = "voice", use_camera: bool = True) -> dict:
         VIDEO_DIR.mkdir(parents=True, exist_ok=True)
         IRIS_DIR.mkdir(parents=True, exist_ok=True)
         path = VIDEO_DIR / f"clip_{datetime.now():%Y%m%d_%H%M%S}.mp4"
+        cam_cmd = _pi_camera_cmd() if platform.system() == "Linux" else None
+        cam_proc = None
         try:
             log = open(FFMPEG_LOG, "wb")
-            proc = subprocess.Popen(
-                _ffmpeg_command(path, ffmpeg),
-                stdin=subprocess.PIPE, stdout=log, stderr=log,
-            )
+            if cam_cmd:
+                # Raspberry Pi CSI camera: rpicam-vid streams H.264 video, and
+                # ffmpeg adds the I2S mic audio and muxes them into the mp4.
+                mic = _detect_alsa_mic()
+                cam_proc = subprocess.Popen(
+                    [cam_cmd, "-t", "0", "--codec", "h264", "--inline",
+                     "--nopreview", "--framerate", str(FPS),
+                     "--width", "1280", "--height", "720", "-o", "-"],
+                    stdout=subprocess.PIPE, stderr=log,
+                )
+                proc = subprocess.Popen(
+                    [ffmpeg, "-y",
+                     "-thread_queue_size", "1024", "-f", "alsa", "-i", mic,
+                     "-thread_queue_size", "1024", "-i", "pipe:0",
+                     "-map", "1:v:0", "-map", "0:a:0",
+                     "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", str(path)],
+                    stdin=cam_proc.stdout, stdout=log, stderr=log,
+                )
+                cam_proc.stdout.close()          # ffmpeg owns the read end now
+            else:
+                # Laptop (macOS avfoundation) or a USB webcam on Linux (v4l2).
+                proc = subprocess.Popen(
+                    _ffmpeg_command(path, ffmpeg),
+                    stdin=subprocess.PIPE, stdout=log, stderr=log,
+                )
         except Exception as error:
-            return {"status": "error", "message": f"Could not start ffmpeg: {error!r}"}
+            return {"status": "error", "message": f"Could not start recording: {error!r}"}
  
         # Give ffmpeg a moment to actually open the camera/mic. If it died, the
         # device is busy or the device index is wrong -- fail honestly.
-        time.sleep(1.2)
-        if proc.poll() is not None:
+        time.sleep(1.5)
+        if proc.poll() is not None or (cam_proc is not None and cam_proc.poll() is not None):
+            if cam_proc is not None:
+                try:
+                    cam_proc.terminate()
+                except Exception:
+                    pass
             return {"status": "no_camera",
                     "message": "Couldn't open the camera or microphone. The camera may be "
-                               "in use by the vision feature, or the device index is wrong "
-                               f"(see {FFMPEG_LOG})."}
+                               "in use by the vision feature, or the audio/video device is "
+                               f"wrong (see {FFMPEG_LOG})."}
  
         _state.update(recording=True, trigger=trigger, started=time.monotonic(),
-                      path=path, mock=False, proc=proc)
+                      path=path, mock=False, proc=proc, cam_proc=cam_proc)
         print("[Recording] Started (webcam + mic).", flush=True)
         return {"status": "started", "mock": False, "message": "Recording started."}
  
@@ -220,11 +279,30 @@ def stop_recording() -> dict:
         if not _state["recording"]:
             return {"status": "idle", "message": "Nothing is being recorded right now."}
         proc = _state["proc"]
+        cam_proc = _state["cam_proc"]
         started = _state["started"]
         path = _state["path"]
         trigger = _state["trigger"]
  
-    if proc is not None:  # tell ffmpeg to stop and finalize the mp4 (outside the lock)
+    if cam_proc is not None:   # Pi pipeline: stop the camera so ffmpeg finalizes
+        try:
+            cam_proc.terminate()               # ends the H.264 stream -> ffmpeg sees EOF
+            cam_proc.wait(timeout=5)
+        except Exception:
+            try:
+                cam_proc.kill()
+            except Exception:
+                pass
+        if proc is not None:
+            try:
+                proc.wait(timeout=10)          # ffmpeg writes the moov atom and exits
+            except Exception:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                except Exception:
+                    proc.kill()
+    elif proc is not None:   # laptop / USB: tell ffmpeg to quit cleanly with 'q'
         try:
             proc.communicate(input=b"q", timeout=10)   # 'q' = quit cleanly
         except Exception:
@@ -248,7 +326,7 @@ def stop_recording() -> dict:
         _save(items)
         where = clip["file"] or "(mock, no file)"
         _state.update(recording=False, trigger="", started=0.0, proc=None,
-                      path=None, mock=False)
+                      cam_proc=None, path=None, mock=False)
         print(f"[Recording] Saved {clip['length']} -> {where}", flush=True)
  
     cleanup_old_recordings()        # keep the device from filling up

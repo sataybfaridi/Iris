@@ -158,13 +158,16 @@ async def _announce(text: str) -> None:
     print(f"[Device] {text}", flush=True)
     async with _announce_lock:
         try:
-            if sys.platform == "darwin":
-                await asyncio.to_thread(
-                    subprocess.run, ["say", text],
-                    check=False,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
+            if sys.platform == "darwin":          # laptop: macOS built-in voice
+                cmd = ["say", text]
+            else:                                  # Raspberry Pi / Linux
+                cmd = ["espeak-ng", text]          # sudo apt install espeak-ng
+            await asyncio.to_thread(
+                subprocess.run, cmd,
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
         except Exception:
             pass  # a missing TTS must never crash IRIS
 
@@ -231,7 +234,25 @@ async def start_web_server(setup_state: SetupState) -> None:
 
 
 def _battery_percent():
-    """Real battery percent (needs psutil), or None if it can't be read."""
+    """Real battery percent. On the Pi this reads the MAX17048 fuel gauge over
+    I2C (address 0x36, SOC register 0x04); on the laptop it falls back to
+    psutil. Returns None if neither is available."""
+    # Raspberry Pi: MAX17048 fuel gauge on I2C bus 1 (GPIO2 SDA / GPIO3 SCL).
+    try:
+        import smbus2
+        bus = smbus2.SMBus(1)
+        try:
+            raw = bus.read_word_data(0x36, 0x04)      # SOC (state-of-charge) register
+        finally:
+            bus.close()
+        # read_word_data returns the word little-endian; the MAX17048 sends it
+        # big-endian, so swap the bytes. High byte = whole %, low byte = 1/256ths.
+        soc = (((raw & 0xFF) << 8) | (raw >> 8)) / 256.0
+        if 0 <= soc <= 100:
+            return int(round(soc))
+    except Exception:
+        pass
+    # Laptop: psutil.
     try:
         import psutil
         battery = psutil.sensors_battery()

@@ -6,6 +6,7 @@ Provisional assumptions (not confirmed final wiring or ALSA device names):
   from 24 kHz mono to 48 kHz stereo. PortAudio uses ALSA defaults (`device=None`).
 - Talk button: BCM GPIO17; camera button: BCM GPIO27.
 - Volume up: BCM GPIO23; volume down: BCM GPIO24.
+- Emergency Assistance button: BCM GPIO25 (Pin 22).
 - Buttons are active-low with internal pull-ups and 50 ms debounce.
 - Picamera2 is installed via apt (`python3-picamera2`), not requirements.txt.
 - Camera works with Camera Module 2 (fixed focus) and Module 3 (autofocus).
@@ -53,6 +54,7 @@ TALK_BUTTON_GPIO = 17
 CAMERA_BUTTON_GPIO = 27
 VOLUME_UP_BUTTON_GPIO = 23
 VOLUME_DOWN_BUTTON_GPIO = 24
+EMERGENCY_BUTTON_GPIO = 25        # Emergency Assistance button (Pin 22)
 BUTTON_BOUNCE_TIME_S = 0.05
 GPS_STALE_AFTER_SECONDS = 15.0
 GPS_FIX_WAIT_SECONDS = 2.5
@@ -730,6 +732,9 @@ class PiButton:
         self._pin = pin
         self._queue: asyncio.Queue[ButtonEvent] = asyncio.Queue()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        # Current pressed state, so setup mode (Camera+Talk) can poll it, the
+        # same way the laptop button does.
+        self._pressed = False
         # pull_up=True → active-low; bounce_time is seconds (50 ms).
         self._device = GPIOButton(
             pin,
@@ -740,6 +745,7 @@ class PiButton:
         self._device.when_released = self._on_released
 
     def _on_pressed(self) -> None:
+        self._pressed = True
         if self._loop is not None:
             self._loop.call_soon_threadsafe(
                 self._queue.put_nowait,
@@ -747,6 +753,7 @@ class PiButton:
             )
 
     def _on_released(self) -> None:
+        self._pressed = False
         if self._loop is not None:
             self._loop.call_soon_threadsafe(
                 self._queue.put_nowait,
@@ -934,6 +941,7 @@ class PiPeripherals:
         self.camera_button = create_button(CAMERA_BUTTON_GPIO)
         self.volume_up_button = create_button(VOLUME_UP_BUTTON_GPIO)
         self.volume_down_button = create_button(VOLUME_DOWN_BUTTON_GPIO)
+        self.emergency_button = create_button(EMERGENCY_BUTTON_GPIO)
 
     async def start(self) -> None:
         """Start GPS reading; defer audio and camera until their buttons are held."""
@@ -951,6 +959,7 @@ class PiPeripherals:
         await self.camera_button.close()
         await self.volume_up_button.close()
         await self.volume_down_button.close()
+        await self.emergency_button.close()
 
 
 def create_peripherals(settings: Settings) -> CompanionPeripherals:

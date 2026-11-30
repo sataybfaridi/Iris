@@ -3,7 +3,10 @@ python-dotenv>=1.0.0
 opencv-python>=4.8.0
 sounddevice>=0.4.6
 imageio-ffmpeg>=0.4.9         # bundles ffmpeg for recording webcam+mic with sound
-psutil>=5.9                   # real battery % for the dashboard (optional: shows "—" without it)
+psutil>=5.9                   # laptop battery % for the dashboard (optional: shows "—" without it)
+smbus2>=0.4; platform_system == "Linux"   # Pi: read MAX17048 fuel gauge over I2C for real battery %
+# Pi voice: the device speaks via `espeak-ng`, installed with apt, NOT pip:
+#   sudo apt install espeak-ng
 gpiozero>=2.0
 lgpio>=0.2.2.0; platform_system == "Linux"
 pyserial>=3.5
