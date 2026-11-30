@@ -3,10 +3,16 @@
 import array
 import asyncio
 import math
+import os
+import subprocess
+import sys
 import time
+import webbrowser
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+import emergency_calls
+import recording
 from config import DeploymentMode, Settings
 from interfaces import (
     AUDIO_OUTPUT_SAMPLE_RATE_HZ,
@@ -38,6 +44,321 @@ from vision.tools import (
 LIVE_CONNECT_ATTEMPTS = 3
 LIVE_CONNECT_RETRY_SECONDS = 2.0
 
+# Hold the emergency button at least this long before the alert fires, so a
+# brief accidental press never calls anyone.
+EMERGENCY_HOLD_SECONDS = 5.0
+
+
+async def _fire_emergency(location=None) -> None:
+    """Call the saved emergency contacts in priority order.
+
+    Runs the blocking call off the event loop so the rest of the device keeps
+    responding, reads the live location fix at fire time, and swallows any
+    error — an alert failure must never crash IRIS.
+    """
+    print("[Emergency] Button held — firing emergency alert.", flush=True)
+    await _announce("Sending an emergency alert now.")
+    location_text = None
+    if location is not None:
+        try:
+            fix = await location.current_fix()
+            location_text = (
+                f"{fix.latitude:.5f}, {fix.longitude:.5f} "
+                f"(accuracy {fix.accuracy_meters:.0f} m)"
+            )
+        except Exception as error:
+            print(f"[Emergency] Could not read location: {error!r}", flush=True)
+    try:
+        result = await asyncio.to_thread(
+            emergency_calls.call_emergency_contacts,
+            location_text,       # location string (None if unavailable)
+            "emergency button",  # reason
+            None,                # mock=None -> decided by IRIS_CALLS_MODE in .env
+            False,               # interactive=False (never block on input())
+        )
+        print(f"[Emergency] {result.get('message', result)}", flush=True)
+        # Say the real outcome out loud, so the user knows whether it worked.
+        status = result.get("status")
+        if status == "emailed":
+            names = ", ".join(result.get("emailed", [])) or "your contacts"
+            await _announce(f"Emergency alert sent. I emailed {names}.")
+        elif status == "no_contacts":
+            await _announce("I could not send an emergency alert. No contacts are saved.")
+        elif status == "email_not_configured":
+            await _announce("I could not send the emergency alert. Email is not set up.")
+        elif status == "no_email_contacts":
+            await _announce("I could not send the emergency alert. No contact has an email address.")
+        else:
+            await _announce("I could not send the emergency alert.")
+    except Exception as error:
+        print(f"[Emergency] Alert failed: {error!r}", flush=True)
+        await _announce("The emergency alert failed.")
+
+
+async def listen_for_emergency_hold(
+    button: Button, location=None, hold_seconds: float = EMERGENCY_HOLD_SECONDS
+) -> None:
+    """Fire the emergency alert when the button is held for hold_seconds.
+
+    A quick tap does nothing: releasing before the time is up cancels it.
+    """
+    pressed_at: float | None = None
+    async for event in button.events():
+        if event.pressed:
+            pressed_at = time.monotonic()
+        else:
+            if pressed_at is not None:
+                held = time.monotonic() - pressed_at
+                pressed_at = None
+                if held >= hold_seconds:
+                    await _fire_emergency(location)
+                else:
+                    remaining = hold_seconds - held
+                    print(
+                        f"[Emergency] Released too soon "
+                        f"(hold {remaining:.1f}s longer to trigger).",
+                        flush=True,
+                    )
+
+
+# ============================================================
+# Voice recording ("start recording" / "stop recording")
+# The DEVICE records and announces the real result. Gemini is told (below)
+# never to claim recording status, since it doesn't actually control it.
+# ============================================================
+
+RECORDING_INSTRUCTION = (
+    "The device controls video recording by itself and announces the real "
+    "result out loud. You do NOT control recording and you do NOT know whether "
+    "it actually worked. Never claim that recording started, stopped, saved, or "
+    "failed, and never say things like 'okay, recording'. If the user asks to "
+    "start or stop recording, do not comment on the recording itself -- let the "
+    "device announce it."
+)
+
+
+def _with_recording_note(instruction: str) -> str:
+    """Append the recording note to Gemini's system instruction (a string)."""
+    return instruction + "\n\n" + RECORDING_INSTRUCTION
+
+
+# Announcements: speak one line at a time, dropping an exact repeat heard in the
+# last few seconds. macOS 'say' for the laptop; the Pi's TTS would go here.
+_announce_lock = asyncio.Lock()
+_announce_recent: dict[str, float] = {}
+_ANNOUNCE_REPEAT_GAP = 4.0
+
+
+async def _announce(text: str) -> None:
+    """Say something out loud (and print it), one voice at a time."""
+    now = time.monotonic()
+    if now - _announce_recent.get(text, 0.0) < _ANNOUNCE_REPEAT_GAP:
+        return
+    _announce_recent[text] = now
+    print(f"[Device] {text}", flush=True)
+    async with _announce_lock:
+        try:
+            if sys.platform == "darwin":
+                await asyncio.to_thread(
+                    subprocess.run, ["say", text],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+        except Exception:
+            pass  # a missing TTS must never crash IRIS
+
+
+async def _maybe_handle_recording_command(text: str) -> None:
+    """Start/stop the dashcam when the user says so, and announce the TRUE
+    result in the device's own voice. The device is the source of truth --
+    Gemini is told not to claim anything about recording."""
+    low = text.lower()
+    if "start recording" in low:
+        if recording.is_recording():
+            return
+        result = await asyncio.to_thread(recording.start_recording, "voice")
+        print(f"[Recording] (voice) {result.get('message', result)}", flush=True)
+        if result.get("status") == "started":
+            await _announce("Recording started.")
+        else:
+            await _announce(result.get("message", "I couldn't start recording."))
+    elif "stop recording" in low or "stop the recording" in low:
+        if not recording.is_recording():
+            return
+        result = await asyncio.to_thread(recording.stop_recording)
+        print(f"[Recording] (voice) {result.get('message', result)}", flush=True)
+        if result.get("status") == "saved":
+            await _announce("Recording saved.")
+        else:
+            await _announce(result.get("message", "I couldn't save the recording."))
+
+
+# ============================================================
+# Dashboard website + live status
+# The website (web_server.py) runs the whole time the device is on, so family
+# can always see status and recordings. Editing contacts is gated by setup mode.
+# ============================================================
+
+SETUP_PORT = os.getenv("IRIS_WEB_PORT", "8080")
+SETUP_URL = f"http://localhost:{SETUP_PORT}"
+STATUS_PATH = emergency_calls.CONTACTS_PATH.parent / "status.json"
+
+
+class SetupState:
+    """Shared device state. `active` = setup mode (whether contacts can be
+    edited); `server` is the always-on dashboard website process."""
+
+    def __init__(self) -> None:
+        self.active = False
+        self.server: "subprocess.Popen | None" = None
+
+
+async def start_web_server(setup_state: SetupState) -> None:
+    """Start the dashboard website once, at boot, and keep it running the whole
+    time the device is on."""
+    if setup_state.server is not None and setup_state.server.poll() is None:
+        return
+    try:
+        env = dict(os.environ, IRIS_WEB_PORT=SETUP_PORT)
+        setup_state.server = await asyncio.to_thread(
+            subprocess.Popen, [sys.executable, "web_server.py"], env=env
+        )
+        await asyncio.sleep(1.0)
+        print(f"[Dashboard] Monitoring website running at {SETUP_URL}", flush=True)
+    except Exception as error:
+        print(f"[Dashboard] Could not start the website: {error!r}", flush=True)
+
+
+def _battery_percent():
+    """Real battery percent (needs psutil), or None if it can't be read."""
+    try:
+        import psutil
+        battery = psutil.sensors_battery()
+        if battery is not None:
+            return int(battery.percent)
+    except Exception:
+        pass
+    return None
+
+
+async def write_status_loop(
+    peripherals: CompanionPeripherals, setup_state: SetupState,
+    location_is_live: bool = False,
+) -> None:
+    """Write the REAL device status to status.json a few times a second, so the
+    dashboard shows live values (camera, recording, battery, location) instead
+    of fakes. Location comes from the same peripheral the SOS uses: the fake
+    fix in mock mode, the real GPS fix on the Pi."""
+    import json
+    while True:
+        location = None
+        try:
+            fix = await peripherals.location.current_fix()
+            location = {
+                "lat": round(fix.latitude, 5),
+                "lon": round(fix.longitude, 5),
+                "accuracy": round(fix.accuracy_meters, 1),
+                "live": location_is_live,
+            }
+        except Exception:
+            location = None     # no fix yet (e.g. GPS still searching)
+        status = {
+            "camera_on": bool(getattr(peripherals.camera, "is_on", False)),
+            "recording": recording.is_recording(),
+            "battery": _battery_percent(),
+            "location": location,
+            "editing_allowed": setup_state.active,
+            "updated": time.time(),
+        }
+        try:
+            STATUS_PATH.parent.mkdir(parents=True, exist_ok=True)
+            STATUS_PATH.write_text(json.dumps(status))
+        except OSError:
+            pass
+        await asyncio.sleep(1.5)
+
+
+# ---- Setup mode: hold Camera + Talk together to toggle contact editing ----
+
+# Hold both buttons together this long before setup mode toggles. Long enough
+# that holding just one (talk or camera) on its own never triggers it.
+SETUP_HOLD_SECONDS = 2.0
+
+# When one setup button goes down, wait this long to see if the OTHER is also
+# going down. If it is, the press is part of the Camera+Talk setup gesture, so
+# talk/camera do NOT fire. Forgiving enough for a slightly staggered press.
+SETUP_COMBO_WINDOW = 0.35
+
+
+async def _enable_editing(setup_state: SetupState) -> None:
+    """Setup mode ON: allow editing contacts, open the dashboard, announce."""
+    setup_state.active = True
+    try:
+        await asyncio.to_thread(webbrowser.open, SETUP_URL)
+    except Exception:
+        pass
+    await _announce(
+        "Setup mode is on. You can now edit the emergency contacts. Hold the "
+        "camera and talk buttons together again to leave setup mode."
+    )
+
+
+async def _disable_editing(setup_state: SetupState) -> None:
+    """Setup mode OFF: contacts go back to view-only. The dashboard stays up."""
+    setup_state.active = False
+    await _announce("Setup mode is off. The contacts are locked again.")
+
+
+async def listen_for_setup_combo(
+    talk_button: Button,
+    camera_button: Button,
+    setup_state: SetupState,
+    hold_seconds: float = SETUP_HOLD_SECONDS,
+) -> None:
+    """Hold Talk + Camera together to TOGGLE setup mode on/off.
+
+    Both buttons are already watched by the talk/camera handlers, so instead of
+    consuming their events here (which would steal them), we just read their
+    current pressed state. Each full hold toggles once; you must release before
+    it will toggle again.
+    """
+    held_since: float | None = None
+    fired = False
+    while True:
+        both_down = (
+            getattr(talk_button, "_pressed", False)
+            and getattr(camera_button, "_pressed", False)
+        )
+        if both_down:
+            if held_since is None:
+                held_since = time.monotonic()
+            elif not fired and time.monotonic() - held_since >= hold_seconds:
+                fired = True
+                if setup_state.active:
+                    await _disable_editing(setup_state)
+                else:
+                    await _enable_editing(setup_state)
+        else:
+            held_since = None
+            fired = False
+        await asyncio.sleep(0.1)
+
+
+def _is_inactivity_close(error: BaseException) -> bool:
+    """True if this is Gemini closing the session for inactivity (code 1008)."""
+    text = f"{error}".lower()
+    return "inactivity" in text or "1008" in text
+
+
+async def _wait_for_talk_press(button: Button) -> None:
+    """Block until the Talk button is pressed. IRIS reconnects to Gemini only
+    when the user actually wants it — never automatically."""
+    async for event in button.events():
+        if event.pressed:
+            print("[Live] Talk pressed — reconnecting.", flush=True)
+            return
+
 
 async def run_gemini_live(
     settings: Settings, peripherals: CompanionPeripherals
@@ -53,8 +374,10 @@ async def run_gemini_live(
         media_resolution=types.MediaResolution.MEDIA_RESOLUTION_HIGH,
         # Camera tools + rules. The laptop webcam faces you, so left and
         # right are flipped; the Pi camera points away like a phone.
-        system_instruction=build_system_instruction(
-            camera_faces_user=settings.mode is DeploymentMode.MOCK
+        system_instruction=_with_recording_note(
+            build_system_instruction(
+                camera_faces_user=settings.mode is DeploymentMode.MOCK
+            )
         ),
         tools=[build_camera_tools(types), build_location_tools(types)],
         realtime_input_config=types.RealtimeInputConfig(
@@ -66,41 +389,58 @@ async def run_gemini_live(
         output_audio_transcription=types.AudioTranscriptionConfig(),
     )
 
-    last_error: BaseException | None = None
-    for attempt in range(1, LIVE_CONNECT_ATTEMPTS + 1):
-        try:
-            print(
-                f"[Live] Connecting to Gemini ({settings.gemini_live_model})"
-                f" attempt {attempt}/{LIVE_CONNECT_ATTEMPTS}…",
-                flush=True,
-            )
-            async with client.aio.live.connect(
-                model=settings.gemini_live_model,
-                config=live_config,
-            ) as session:
-                print("[Live] Connected.", flush=True)
-                await stream_live_session(
-                    peripherals,
-                    session,
-                    settings.google_maps_api_key,
-                    use_gps=settings.mode is DeploymentMode.HARDWARE,
+    # Outer loop: Gemini closes the session after a quiet spell (error 1008).
+    # Instead of crashing we PARK the voice session and wait for a Talk press to
+    # reconnect. The dashboard, status, and SOS keep running the whole time
+    # (they live in separate device tasks), so monitoring never stops.
+    while True:
+        last_error: BaseException | None = None
+        for attempt in range(1, LIVE_CONNECT_ATTEMPTS + 1):
+            try:
+                print(
+                    f"[Live] Connecting to Gemini ({settings.gemini_live_model})"
+                    f" attempt {attempt}/{LIVE_CONNECT_ATTEMPTS}…",
+                    flush=True,
                 )
-            return
-        except (TimeoutError, OSError, ConnectionError) as error:
-            last_error = error
-            print(
-                f"[Live] Connect failed: {error!r}",
-                flush=True,
-            )
-            if attempt < LIVE_CONNECT_ATTEMPTS:
-                await asyncio.sleep(LIVE_CONNECT_RETRY_SECONDS)
-
-    raise ConnectionError(
-        "Timed out opening the Gemini Live WebSocket after "
-        f"{LIVE_CONNECT_ATTEMPTS} attempts. Check Pi internet "
-        "(ping/DNS), firewall, and that GEMINI_API_KEY / "
-        "GEMINI_LIVE_MODEL are valid."
-    ) from last_error
+                async with client.aio.live.connect(
+                    model=settings.gemini_live_model,
+                    config=live_config,
+                ) as session:
+                    print("[Live] Connected.", flush=True)
+                    await stream_live_session(
+                        peripherals,
+                        session,
+                        settings.google_maps_api_key,
+                        use_gps=settings.mode is DeploymentMode.HARDWARE,
+                    )
+                return  # the session ended on its own -> we're done
+            except (TimeoutError, OSError, ConnectionError) as error:
+                last_error = error
+                print(f"[Live] Connect failed: {error!r}", flush=True)
+                if attempt < LIVE_CONNECT_ATTEMPTS:
+                    await asyncio.sleep(LIVE_CONNECT_RETRY_SECONDS)
+            except Exception as error:
+                if _is_inactivity_close(error):
+                    print(
+                        "[Live] Session closed (inactivity). "
+                        "Press Talk to wake IRIS.",
+                        flush=True,
+                    )
+                    await _announce(
+                        "I paused listening after a quiet spell. "
+                        "Press the talk button to wake me up."
+                    )
+                    await _wait_for_talk_press(peripherals.talk_button)
+                    break  # leave the attempt loop; the outer while reconnects
+                raise  # any other error is real -> let it propagate
+        else:
+            # Every connect attempt failed (no reconnect-break, no return).
+            raise ConnectionError(
+                "Timed out opening the Gemini Live WebSocket after "
+                f"{LIVE_CONNECT_ATTEMPTS} attempts. Check internet "
+                "(ping/DNS), firewall, and that GEMINI_API_KEY / "
+                "GEMINI_LIVE_MODEL are valid."
+            ) from last_error
 
 
 async def stream_live_session(
@@ -438,6 +778,8 @@ async def handle_live_response(
     heard = getattr(server_content, "input_transcription", None)
     if heard is not None and getattr(heard, "text", None):
         print(f"[You] {heard.text}", flush=True)
+        # The device handles "start/stop recording" itself (not Gemini).
+        await _maybe_handle_recording_command(heard.text)
     said = getattr(server_content, "output_transcription", None)
     if said is not None and getattr(said, "text", None):
         print(f"[Iris] {said.text}", flush=True)
@@ -631,6 +973,9 @@ async def listen_for_button_events(
                 status_label="Listening (sending microphone audio)",
                 on_capture_started=start_talking,
                 on_capture_stopped=end_talking,
+                combo_check=lambda: getattr(
+                    peripherals.camera_button, "_pressed", False
+                ),
             )
         ),
         asyncio.create_task(
@@ -642,6 +987,9 @@ async def listen_for_button_events(
                 else (lambda: keep_camera_running(peripherals)),
                 state,
                 play_sound=lambda pcm: _play_sound(peripherals, pcm, background),
+                combo_check=lambda: getattr(
+                    peripherals.talk_button, "_pressed", False
+                ),
             )
         ),
         asyncio.create_task(
@@ -702,6 +1050,7 @@ async def listen_for_capture_button(
     status_label: str,
     on_capture_stopped: Callable[[], Awaitable[None]] | None = None,
     on_capture_started: Callable[[], Awaitable[None]] | None = None,
+    combo_check: Callable[[], bool] | None = None,
 ) -> None:
     """Start streaming while a button is held, then stop on release."""
     events = button.events().__aiter__()
@@ -723,6 +1072,10 @@ async def listen_for_capture_button(
                 next_event = asyncio.create_task(anext(events))
 
                 if event.pressed and sender is None:
+                    if combo_check is not None:
+                        await asyncio.sleep(SETUP_COMBO_WINDOW)
+                        if combo_check():
+                            continue  # Camera also held: setup gesture, not talk.
                     if on_capture_started is not None:
                         await on_capture_started()
                     await start_capture()
@@ -794,6 +1147,7 @@ async def listen_for_camera_toggle(
     state: VisionState,
     play_sound: Callable[[bytes], None] | None = None,
     auto_off_s: float = CAMERA_AUTO_OFF_S,
+    combo_check: Callable[[], bool] | None = None,
 ) -> None:
     """Press C: camera on (rising beep). Press C again: off (falling beep).
 
@@ -848,6 +1202,10 @@ async def listen_for_camera_toggle(
                 next_event = asyncio.create_task(anext(events))
                 # Only the press counts; letting go of C does nothing.
                 if event.pressed:
+                    if combo_check is not None:
+                        await asyncio.sleep(SETUP_COMBO_WINDOW)
+                        if combo_check():
+                            continue  # Talk also held: setup gesture, not camera.
                     if sender is None:
                         await turn_on()
                     else:

@@ -600,6 +600,52 @@ class LaptopCamera:
             "frame": frame,
         }
 
+class _SharedKeyboard:
+    """One pynput listener shared by every LaptopButton.
+
+    Giving each button its own keyboard.Listener spawns a separate OS
+    key-translation thread per button. On macOS that code path is not
+    thread-safe, so multiple listeners racing aborts the whole process
+    (SIGABRT / "zsh: abort"). One shared listener that fans key events out
+    to every button avoids it.
+    """
+
+    def __init__(self) -> None:
+        self._buttons: list["LaptopButton"] = []
+        self._listener = None
+        self._lock = threading.Lock()
+
+    def register(self, button: "LaptopButton") -> None:
+        with self._lock:
+            if button not in self._buttons:
+                self._buttons.append(button)
+            if self._listener is None:
+                self._listener = keyboard.Listener(
+                    on_press=self._on_press,
+                    on_release=self._on_release,
+                )
+                self._listener.start()
+
+    def unregister(self, button: "LaptopButton") -> None:
+        with self._lock:
+            if button in self._buttons:
+                self._buttons.remove(button)
+            if not self._buttons and self._listener is not None:
+                self._listener.stop()
+                self._listener = None
+
+    def _on_press(self, key) -> None:
+        for button in list(self._buttons):
+            button._on_press(key)
+
+    def _on_release(self, key) -> None:
+        for button in list(self._buttons):
+            button._on_release(key)
+
+
+_SHARED_KEYBOARD = _SharedKeyboard()
+
+
 class LaptopButton:
     """
     Laptop keyboard button used for development testing.
@@ -649,22 +695,15 @@ class LaptopButton:
 
     async def events(self):
         self._loop = asyncio.get_running_loop()
-
-        if self._listener is None:
-            self._listener = keyboard.Listener(
-                on_press=self._on_press,
-                on_release=self._on_release,
-            )
-            self._listener.start()
+        # Register with the one shared listener instead of starting our own.
+        _SHARED_KEYBOARD.register(self)
 
         while True:
             event = await self._queue.get()
             yield event
 
     async def close(self) -> None:
-        if self._listener is not None:
-            self._listener.stop()
-            self._listener = None
+        _SHARED_KEYBOARD.unregister(self)
 
 class LaptopLocation:
     """Fixed GPS fix from the environment, used for laptop development."""
@@ -709,6 +748,9 @@ class LaptopPeripherals:
         )
         self.volume_up_button = create_button(keyboard.Key.up)
         self.volume_down_button = create_button(keyboard.Key.down)
+        # Emergency / SOS button. On the laptop it's the 'e' key — HOLD it for
+        # 5 seconds to fire the alert. On the Pi this becomes a GPIO button.
+        self.emergency_button = create_button(keyboard.KeyCode.from_char("e"))
 
     async def start(self) -> None:
         """Defer audio and camera capture until their buttons are held."""
@@ -722,6 +764,7 @@ class LaptopPeripherals:
         await self.camera_button.close()
         await self.volume_up_button.close()
         await self.volume_down_button.close()
+        await self.emergency_button.close()
 
 def create_peripherals(settings: Settings) -> CompanionPeripherals:
     """Build the laptop peripheral bundle used for mock development."""

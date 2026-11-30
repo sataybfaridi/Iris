@@ -391,7 +391,7 @@ class LiveServiceTests(unittest.IsolatedAsyncioTestCase):
                     raise end_of_session
                 yield SimpleNamespace(server_content=None)
 
-        async def handle(response, peripherals, audio_queue, speaking=False):
+        async def handle(response, peripherals, audio_queue, speaking=False, model_idle=None):
             handled_responses.append(response)
             return speaking
 

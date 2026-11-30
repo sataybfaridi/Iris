@@ -164,6 +164,7 @@ class CompanionPeripherals(Protocol):
     camera_button: Button
     volume_up_button: Button
     volume_down_button: Button
+    emergency_button: Button
     location: Location
 
     async def start(self) -> None: ...

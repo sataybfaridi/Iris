@@ -6,7 +6,7 @@ import array
 import asyncio
 import unittest
 
-from gemini_service import listen_for_volume_button
+from gemini.service import listen_for_volume_button
 from interfaces import VOLUME_DEFAULT, VOLUME_MAX, VOLUME_MIN, ButtonEvent
 from peripherals.hardware import PiAudioOutput
 from peripherals.mock import LaptopAudioOutput

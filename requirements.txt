@@ -2,6 +2,8 @@ google-genai>=1.0.0
 python-dotenv>=1.0.0
 opencv-python>=4.8.0
 sounddevice>=0.4.6
+imageio-ffmpeg>=0.4.9         # bundles ffmpeg for recording webcam+mic with sound
+psutil>=5.9                   # real battery % for the dashboard (optional: shows "—" without it)
 gpiozero>=2.0
 lgpio>=0.2.2.0; platform_system == "Linux"
 pyserial>=3.5

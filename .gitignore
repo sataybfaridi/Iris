@@ -7,3 +7,6 @@ __pycache__/
 .coverage
 htmlcov/
 PROJECT_CONTEXT.md
+# IRIS local data (contacts, accounts/passwords, recordings, status) — never commit
+data/
+.DS_Store
