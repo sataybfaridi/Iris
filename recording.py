@@ -26,6 +26,7 @@ Files (same place the device/dashboard read from):
     data/recordings/clip_*.mp4      the video+audio files
 """
  
+import atexit
 import json
 import logging
 import os
@@ -112,6 +113,22 @@ def _unlink_quiet(*paths) -> None:
             pass
  
  
+def _kill_cam_on_exit() -> None:
+    """Kill the camera process if the program exits (even via an unhandled
+    crash) while a recording is running. Without this, a crash mid-recording
+    leaves rpicam running and holding the camera, so the NEXT run can't record
+    ('Pipeline handler in use by another process')."""
+    cam = _state.get("cam_proc")
+    if cam is not None and cam.poll() is None:
+        try:
+            cam.kill()
+        except Exception:
+            pass
+
+
+atexit.register(_kill_cam_on_exit)
+
+
 def _load() -> list:
     try:
         return json.loads(RECORDINGS_PATH.read_text())
