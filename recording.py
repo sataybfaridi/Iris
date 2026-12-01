@@ -368,10 +368,15 @@ def _mux_pi(video_path, wav_path, out_path):
         setts = f"setts=ts=N/{FPS}/TB"
         cmd = [ffmpeg, "-y", "-framerate", str(FPS), "-i", str(video_path)]
         if have_audio:
+            # Audio is MP3, not AAC, on purpose. The dashboard plays clips in the
+            # browser's <video> tag, and Chromium on Raspberry Pi OS ships WITHOUT
+            # the AAC decoder (it's proprietary) -- so AAC audio comes out silent
+            # in the browser even though the H.264 video plays. MP3 is royalty-
+            # free, Chromium decodes it, and VLC / phones / Macs all play it too.
             cmd += ["-i", str(wav_path),
                     "-map", "0:v:0", "-map", "1:a:0",
                     "-c:v", "copy", "-bsf:v", setts,
-                    "-c:a", "aac", "-b:a", "128k",
+                    "-c:a", "libmp3lame", "-b:a", "128k",
                     "-movflags", "+faststart", str(out_path)]
         else:
             cmd += ["-c:v", "copy", "-bsf:v", setts,
