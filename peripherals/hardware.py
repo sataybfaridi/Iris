@@ -24,6 +24,7 @@ import time
 from collections.abc import Callable
 from typing import Any, Optional
 
+import recording
 from config import Settings
 from interfaces import (
     AUDIO_INPUT_SAMPLE_RATE_HZ,
@@ -133,17 +134,21 @@ class PiAudioInput:
         self._stream = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._pending = bytearray()
+        # True only while the Talk button is held. The mic stream itself stays
+        # open the whole session (the I2S device can't be reopened, and keeping
+        # it warm lets the recording feature tap ambient audio even when you're
+        # not talking to Gemini). This flag gates whether captured frames are
+        # actually forwarded to Gemini.
+        self._listening = False
 
     async def start_capture(self) -> None:
-        """Start capturing from the ALSA-default Voice HAT input device."""
+        """Begin forwarding mic audio to Gemini (Talk pressed).
+
+        The ALSA stream is opened once and left running for the whole session,
+        so we only (re)start it if it isn't already going, then flip _listening
+        on and drop anything captured while we weren't listening.
+        """
         import sounddevice as sd
-
-        if self._stream is not None and self._stream.active:
-            return
-
-        while not self._queue.empty():
-            self._queue.get_nowait()
-        self._pending.clear()
 
         self._loop = asyncio.get_running_loop()
 
@@ -158,14 +163,33 @@ class PiAudioInput:
                 callback=self._audio_callback,
             )
 
-        self._stream.start()
+        if not self._stream.active:
+            self._stream.start()
+
+        # Drop frames captured while we weren't listening so Gemini doesn't hear
+        # stale audio from before this press.
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+            except Exception:
+                break
+
+        self._listening = True
 
     def _audio_callback(self, indata, frames, time_info, status) -> None:
         mono = _stereo_i16_to_mono(bytes(indata))
         pcm16 = _downsample_i16_mono(mono, _INPUT_DOWNSAMPLE, self._pending)
-        if not pcm16 or self._loop is None:
+        if not pcm16:
             return
-        self._loop.call_soon_threadsafe(self._queue.put_nowait, pcm16)
+        # Always hand a copy to the recorder (a no-op unless a sound recording
+        # is in progress) so clips get ambient audio even when Talk isn't held.
+        try:
+            recording.feed_pcm(pcm16)
+        except Exception:
+            pass
+        # Only forward to Gemini while the Talk button is held.
+        if self._listening and self._loop is not None:
+            self._loop.call_soon_threadsafe(self._queue.put_nowait, pcm16)
 
     async def frames(self):
         """Yield one capture's queued microphone frames until the stop sentinel."""
@@ -176,10 +200,9 @@ class PiAudioInput:
             yield AudioInputFrame(pcm=pcm)
 
     async def stop_capture(self) -> None:
-        """Stop capturing and enqueue a sentinel so the sender can drain the queue."""
-        if self._stream is not None and self._stream.active:
-            self._stream.stop()
-
+        """Stop forwarding to Gemini (Talk released). The stream stays open so
+        the recorder can keep tapping audio; it's fully closed in close()."""
+        self._listening = False
         await asyncio.sleep(0)
         self._queue.put_nowait(None)
 

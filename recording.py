@@ -32,9 +32,11 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import threading
 import time
+import wave
 from datetime import datetime
 from pathlib import Path
  
@@ -55,7 +57,59 @@ _lock = threading.Lock()
 _state = {
     "recording": False, "trigger": "", "started": 0.0,
     "proc": None, "cam_proc": None, "path": None, "mock": False,
+    "video_path": None, "wav_path": None,
 }
+
+
+# --- microphone tap (Raspberry Pi) -----------------------------------------
+# On the Pi the I2S mic (ALSA card 0) can only be opened by one program, and
+# IRIS already holds it for Gemini. So instead of opening the mic a second time
+# (which fails with "Device or resource busy"), the audio driver hands us a copy
+# of every 16 kHz mono PCM frame it captures and we write those straight into a
+# .wav while recording. No second device, no clash. On stop we mux that .wav
+# with the camera's video into one .mp4.
+_wav_lock = threading.Lock()
+_wav = None            # wave.Wave_write while a sound recording is running, else None
+_audio_active = False  # True only while we want frames written to the wav
+
+
+def feed_pcm(pcm: bytes) -> None:
+    """Called from the audio driver's capture callback with 16 kHz mono 16-bit
+    PCM. Appends it to the recording's .wav when a sound recording is running.
+    Cheap and lock-guarded so it never blocks the audio thread for long."""
+    if not _audio_active:
+        return
+    with _wav_lock:
+        w = _wav
+        if w is not None:
+            try:
+                w.writeframes(pcm)
+            except Exception:
+                pass
+
+
+def _close_wav() -> None:
+    """Stop the mic tap and close the .wav (safe to call more than once)."""
+    global _wav, _audio_active
+    _audio_active = False
+    with _wav_lock:
+        w = _wav
+        _wav = None
+    if w is not None:
+        try:
+            w.close()
+        except Exception:
+            pass
+
+
+def _unlink_quiet(*paths) -> None:
+    """Delete temp files if they exist, ignoring errors."""
+    for p in paths:
+        try:
+            if p is not None and Path(p).exists():
+                Path(p).unlink()
+        except Exception:
+            pass
  
  
 def _load() -> list:
@@ -220,59 +274,119 @@ def start_recording(trigger: str = "voice", use_camera: bool = True) -> dict:
  
         VIDEO_DIR.mkdir(parents=True, exist_ok=True)
         IRIS_DIR.mkdir(parents=True, exist_ok=True)
-        path = VIDEO_DIR / f"clip_{datetime.now():%Y%m%d_%H%M%S}.mp4"
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        path = VIDEO_DIR / f"clip_{stamp}.mp4"           # final muxed clip
+        video_path = None
+        wav_path = None
         cam_cmd = _pi_camera_cmd() if platform.system() == "Linux" else None
         cam_proc = None
+        proc = None
         try:
             log = open(FFMPEG_LOG, "wb")
             if cam_cmd:
-                # Raspberry Pi CSI camera: rpicam-vid streams H.264 video, and
-                # ffmpeg adds the I2S mic audio and muxes them into the mp4.
-                mic = _detect_alsa_mic()
+                # Raspberry Pi CSI camera. rpicam-vid records the VIDEO straight
+                # to a file (piping to stdout fails on the Pi 5, which software-
+                # encodes via libav and can't pick a format for a pipe). We do
+                # NOT open the mic here -- it's busy with Gemini -- the audio
+                # comes in through feed_pcm() into a .wav, and stop_recording
+                # muxes the two into the .mp4.
+                video_path = VIDEO_DIR / f"clip_{stamp}.h264"
+                wav_path = VIDEO_DIR / f"clip_{stamp}.wav"
                 cam_proc = subprocess.Popen(
-                    [cam_cmd, "-t", "0", "--codec", "h264", "--inline",
-                     "--nopreview", "--framerate", str(FPS),
-                     "--width", "1280", "--height", "720", "-o", "-"],
-                    stdout=subprocess.PIPE, stderr=log,
+                    [cam_cmd, "-t", "0", "--nopreview", "--framerate", str(FPS),
+                     "--width", "1280", "--height", "720", "-o", str(video_path)],
+                    stdout=log, stderr=log,
                 )
-                proc = subprocess.Popen(
-                    [ffmpeg, "-y",
-                     "-thread_queue_size", "1024", "-f", "alsa", "-i", mic,
-                     "-thread_queue_size", "1024", "-i", "pipe:0",
-                     "-map", "1:v:0", "-map", "0:a:0",
-                     "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", str(path)],
-                    stdin=cam_proc.stdout, stdout=log, stderr=log,
-                )
-                cam_proc.stdout.close()          # ffmpeg owns the read end now
+                # Open the .wav the audio driver will feed: 16 kHz mono 16-bit,
+                # the exact format IRIS already captures for Gemini.
+                wav = wave.open(str(wav_path), "wb")
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(16_000)
+                global _wav, _audio_active
+                with _wav_lock:
+                    _wav = wav
+                _audio_active = True
             else:
-                # Laptop (macOS avfoundation) or a USB webcam on Linux (v4l2).
+                # Laptop (macOS avfoundation) or a USB webcam on Linux (v4l2):
+                # ffmpeg grabs camera + mic directly, as before.
                 proc = subprocess.Popen(
                     _ffmpeg_command(path, ffmpeg),
                     stdin=subprocess.PIPE, stdout=log, stderr=log,
                 )
         except Exception as error:
+            _close_wav()
+            _unlink_quiet(video_path, wav_path)
             return {"status": "error", "message": f"Could not start recording: {error!r}"}
- 
-        # Give ffmpeg a moment to actually open the camera/mic. If it died, the
-        # device is busy or the device index is wrong -- fail honestly.
+
+        # Give capture a moment to actually open the camera. If the process
+        # died, the camera is busy or wrong -- fail honestly (no fake clip).
         time.sleep(1.5)
-        if proc.poll() is not None or (cam_proc is not None and cam_proc.poll() is not None):
+        died = (cam_proc is not None and cam_proc.poll() is not None) or \
+               (proc is not None and proc.poll() is not None)
+        if died:
             if cam_proc is not None:
                 try:
                     cam_proc.terminate()
                 except Exception:
                     pass
+            _close_wav()
+            _unlink_quiet(video_path, wav_path)
             return {"status": "no_camera",
-                    "message": "Couldn't open the camera or microphone. The camera may be "
-                               "in use by the vision feature, or the audio/video device is "
-                               f"wrong (see {FFMPEG_LOG})."}
- 
+                    "message": "Couldn't open the camera. It may be in use by the vision "
+                               f"feature -- turn the camera off and try again (see {FFMPEG_LOG})."}
+
         _state.update(recording=True, trigger=trigger, started=time.monotonic(),
-                      path=path, mock=False, proc=proc, cam_proc=cam_proc)
-        print("[Recording] Started (webcam + mic).", flush=True)
+                      path=path, mock=False, proc=proc, cam_proc=cam_proc,
+                      video_path=video_path, wav_path=wav_path)
+        print("[Recording] Started (camera + mic).", flush=True)
         return {"status": "started", "mock": False, "message": "Recording started."}
  
  
+def _mux_pi(video_path, wav_path, out_path):
+    """Combine the Pi's recorded video (.h264) and tapped audio (.wav) into one
+    .mp4. Returns the path to save: the muxed .mp4 on success, or the raw video
+    if muxing fails so the moment isn't lost. Inputs are files only -- no capture
+    device is touched, so there's nothing to clash with Gemini over."""
+    video_ok = (video_path is not None and Path(video_path).exists()
+                and Path(video_path).stat().st_size > 0)
+    if not video_ok:
+        return out_path
+    ffmpeg = _ffmpeg_exe()
+    have_audio = (wav_path is not None and Path(wav_path).exists()
+                  and Path(wav_path).stat().st_size > 44)   # 44 = empty .wav header
+    muxed = False
+    if ffmpeg is not None:
+        cmd = [ffmpeg, "-y", "-framerate", str(FPS), "-i", str(video_path)]
+        if have_audio:
+            # NOTE: no -shortest. The raw .h264 carries no timestamps, so
+            # -shortest makes ffmpeg think the video ends immediately and drops
+            # the audio. Without it both full streams are kept and line up.
+            cmd += ["-i", str(wav_path),
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
+                    str(out_path)]
+        else:
+            cmd += ["-c:v", "copy", str(out_path)]          # video only
+        try:
+            with open(FFMPEG_LOG, "ab") as log:
+                result = subprocess.run(cmd, stdout=log, stderr=log, timeout=120)
+            muxed = result.returncode == 0 and Path(out_path).exists()
+        except Exception:
+            muxed = False
+    if muxed:
+        for p in (video_path, wav_path):                    # drop the raw pieces
+            try:
+                if p is not None and Path(p).exists():
+                    Path(p).unlink()
+            except Exception:
+                pass
+        return out_path
+    print("[Recording] Muxing failed; keeping the raw video.", flush=True)
+    return video_path
+
+
+
 def stop_recording() -> dict:
     """Stop recording and save the clip (video + audio) + its metadata."""
     with _lock:
@@ -283,25 +397,22 @@ def stop_recording() -> dict:
         started = _state["started"]
         path = _state["path"]
         trigger = _state["trigger"]
- 
-    if cam_proc is not None:   # Pi pipeline: stop the camera so ffmpeg finalizes
+        video_path = _state["video_path"]
+        wav_path = _state["wav_path"]
+
+    if cam_proc is not None:
+        # Raspberry Pi: stop the mic tap and the camera, then mux video + audio.
+        _close_wav()                               # finish writing the .wav
         try:
-            cam_proc.terminate()               # ends the H.264 stream -> ffmpeg sees EOF
-            cam_proc.wait(timeout=5)
+            cam_proc.send_signal(signal.SIGINT)    # rpicam stops + finalizes its file
+            cam_proc.wait(timeout=6)
         except Exception:
             try:
                 cam_proc.kill()
+                cam_proc.wait(timeout=3)
             except Exception:
                 pass
-        if proc is not None:
-            try:
-                proc.wait(timeout=10)          # ffmpeg writes the moov atom and exits
-            except Exception:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=5)
-                except Exception:
-                    proc.kill()
+        path = _mux_pi(video_path, wav_path, path)
     elif proc is not None:   # laptop / USB: tell ffmpeg to quit cleanly with 'q'
         try:
             proc.communicate(input=b"q", timeout=10)   # 'q' = quit cleanly
@@ -311,7 +422,7 @@ def stop_recording() -> dict:
                 proc.wait(timeout=5)
             except Exception:
                 proc.kill()
- 
+
     with _lock:
         seconds = max(1, int(time.monotonic() - started))
         clip = {
@@ -326,9 +437,10 @@ def stop_recording() -> dict:
         _save(items)
         where = clip["file"] or "(mock, no file)"
         _state.update(recording=False, trigger="", started=0.0, proc=None,
-                      cam_proc=None, path=None, mock=False)
+                      cam_proc=None, path=None, mock=False,
+                      video_path=None, wav_path=None)
         print(f"[Recording] Saved {clip['length']} -> {where}", flush=True)
- 
+
     cleanup_old_recordings()        # keep the device from filling up
     return {"status": "saved", "message": f"Saved a {clip['length']} recording.", "clip": clip}
  
