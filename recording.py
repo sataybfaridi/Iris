@@ -357,17 +357,25 @@ def _mux_pi(video_path, wav_path, out_path):
                   and Path(wav_path).stat().st_size > 44)   # 44 = empty .wav header
     muxed = False
     if ffmpeg is not None:
+        # The camera gives us a raw .h264 elementary stream, which has NO
+        # timestamps. Copying it straight into mp4 makes a file ffprobe tolerates
+        # but real players (VLC, the browser's <video>) reject or show black.
+        # Two fixes, no re-encoding:
+        #   -bsf:v setts=ts=N/FPS/TB  -> stamp each frame at N/FPS seconds (CFR)
+        #   -movflags +faststart      -> put the moov atom up front so it streams
+        # -framerate sets the input's assumed rate; no -shortest (it would read
+        # the timestamp-less video as zero-length and drop the audio).
+        setts = f"setts=ts=N/{FPS}/TB"
         cmd = [ffmpeg, "-y", "-framerate", str(FPS), "-i", str(video_path)]
         if have_audio:
-            # NOTE: no -shortest. The raw .h264 carries no timestamps, so
-            # -shortest makes ffmpeg think the video ends immediately and drops
-            # the audio. Without it both full streams are kept and line up.
             cmd += ["-i", str(wav_path),
                     "-map", "0:v:0", "-map", "1:a:0",
-                    "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
-                    str(out_path)]
+                    "-c:v", "copy", "-bsf:v", setts,
+                    "-c:a", "aac", "-b:a", "128k",
+                    "-movflags", "+faststart", str(out_path)]
         else:
-            cmd += ["-c:v", "copy", str(out_path)]          # video only
+            cmd += ["-c:v", "copy", "-bsf:v", setts,
+                    "-movflags", "+faststart", str(out_path)]   # video only
         try:
             with open(FFMPEG_LOG, "ab") as log:
                 result = subprocess.run(cmd, stdout=log, stderr=log, timeout=120)
