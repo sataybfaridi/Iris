@@ -245,47 +245,21 @@ class PiAudioOutput:
                 return
 
             if self._stream is None:
-                # The Voice HAT does capture AND playback on one ALSA card, so
-                # opening the speaker can briefly fail (e.g. "Error querying
-                # device") while the mic stream is busy -- which happens during
-                # a recording. Retry a few times, and if it still won't open,
-                # DROP this audio frame instead of crashing the whole app (a
-                # crash here used to kill an in-progress recording and orphan
-                # the camera process).
-                for attempt in range(4):
-                    try:
-                        self._stream = sd.RawOutputStream(
-                            samplerate=DEVICE_SAMPLE_RATE_HZ,
-                            channels=DEVICE_CHANNELS,
-                            dtype="int16",
-                            device=None,
-                        )
-                        self._stream.start()
-                        break
-                    except sd.PortAudioError as error:
-                        self._stream = None
-                        if attempt == 3:
-                            logger.warning(
-                                "Speaker unavailable, dropping audio frame: %s", error
-                            )
-                            return
-                        await asyncio.sleep(0.15)
+                self._stream = sd.RawOutputStream(
+                    samplerate=DEVICE_SAMPLE_RATE_HZ,
+                    channels=DEVICE_CHANNELS,
+                    dtype="int16",
+                    device=None,
+                )
+                self._stream.start()
 
             stream = self._stream
             try:
                 await asyncio.to_thread(stream.write, device_pcm)
-            except sd.PortAudioError as error:
+            except sd.PortAudioError:
                 if generation != self._generation:
                     return
-                # Don't crash on a transient write error: drop the stream so it
-                # gets recreated next time, skip this frame, and keep running.
-                try:
-                    await asyncio.to_thread(stream.close)
-                except Exception:
-                    pass
-                self._stream = None
-                logger.warning("Speaker write failed, dropping frame: %s", error)
-                return
+                raise
 
     async def interrupt(self) -> None:
         """Discard pending chunks and stop the speaker after its current write."""
