@@ -1,43 +1,76 @@
-# Iris-Blind-Companion
+# Iris
 
-Python 3.10+ prototype for a handheld AI companion using the Google GenAI
-Gemini Live API. `interfaces.py` defines the async hardware/cloud boundary and
-the audio/video frame formats. Domain code is grouped under `location/`,
-`vision/`, `gemini/`, and `peripherals/`. Laptop development is supported by
-webcam, microphone, speaker, and keyboard drivers in `peripherals/mock.py`.
+Handheld voice companion for blind and visually impaired users. Iris runs on a
+Raspberry Pi 5 (or a laptop in mock mode) and talks through Google’s Gemini
+Live API: hold Talk to speak, get short spoken answers, use the camera for
+scene and text help, get walking directions, record incidents, and send an
+emergency email with live location.
+
+Domain code lives under `location/`, `vision/`, `gemini/`, and `peripherals/`.
+`interfaces.py` defines the async hardware boundary and audio/video frame
+formats. Laptop development uses webcam, mic, speaker, and keyboard drivers in
+`peripherals/mock.py`.
+
+## Features
+
+- **Voice conversation** — Gemini Live; mic audio only while Talk is held
+- **Vision** — camera on/off, zoom and refocus tools, short spoken scene/text help
+- **Navigation** — current location, nearby places, English turn-by-turn walking
+  cues (Google Maps Routes + Places), off-route and GPS-loss prompts
+- **Dashcam recording** — say “start recording” / “stop recording”; clips save
+  under `data/recordings/` with camera + mic; device announces start/saved
+- **Emergency alert** — hold the emergency button ~5s to email contacts (with
+  location) via Gmail; contacts managed in the dashboard
+- **Dashboard** — always-on local website for status, contacts, accounts, and
+  recordings; contact editing unlocks in **setup mode** (hold Camera + Talk)
+- **Volume** — software gain levels 0–10 on playback
 
 ## Setup
 
-1. Create a virtual environment and install `requirements.txt`.
-2. Copy `.env.example` to `.env` and set `GEMINI_API_KEY`.
-3. Keep `DEPLOYMENT_MODE=mock` for laptop development or set it to
-   `hardware` for Raspberry Pi 5.
-4. Set `GOOGLE_MAPS_API_KEY` for **both** mock and hardware. The key needs
-   the Routes API and the Places API (New) enabled.
-5. For mock mode, also set `MOCK_LATITUDE`, `MOCK_LONGITUDE`, and
-   `MOCK_LOCATION_ACCURACY_METERS`.
-6. For hardware mode, set `GPS_SERIAL_PORT` (default `/dev/serial0`) and
-   `GPS_BAUD_RATE` (default `9600`) for the u-blox NEO-M8N UART GPS.
-7. Run `python main.py`. In mock mode, hold **Space** to talk and press **C**
-   to toggle the camera. Press **Up** / **Down** for volume. Release Talk to
-   stop sending microphone audio. Ask "where am I?" to hear the coordinates.
-   Ask for directions to a place, or to the nearest gas station, to start
-   turn-by-turn guidance. In mock mode Iris simulates walking along the
-   route; on hardware it advances from live GPS fixes.
+1. Python 3.10+, create a virtual environment, install `requirements.txt`.
+2. Copy `.env.example` to `.env` and fill in keys (see below).
+3. Install **ffmpeg** (recording): `brew install ffmpeg` or `sudo apt install ffmpeg`.
+4. Optional on Pi for spoken status lines beyond recording (emergency/setup):
+   `sudo apt install espeak-ng`. Recording start/stop uses bundled WAVs in
+   `assets/announce/` and does not require espeak.
+5. Run:
 
-The mock mode sends 16 kHz mono PCM microphone audio and JPEG camera images to
-Gemini Live, and plays returned 24 kHz PCM audio through the laptop speaker.
-Camera frames are sent at no more than one per second. Keyboard input uses
-`pynput`; on some operating systems, global keyboard monitoring may require
-accessibility permissions.
+```bash
+python main.py
+```
 
-## Raspberry Pi hardware
+Dashboard (started with the app): **http://localhost:8080**  
+On the same Wi‑Fi, use the Pi’s LAN IP on port `8080` (override with
+`IRIS_WEB_PORT`).
 
-Raspberry Pi hardware mode uses the wired microphone/interface configured as
-the ALSA-default input,
-the MAX98357A as the ALSA-default I2S output, and the CSI-connected Camera
-Module 3 Wide. The provisional button wiring is active-low, each button
-connecting its GPIO pin to ground:
+### Environment (`.env`)
+
+| Variable | Purpose |
+|----------|---------|
+| `DEPLOYMENT_MODE` | `mock` (laptop) or `hardware` (Pi 5) |
+| `GEMINI_API_KEY` | Google AI Studio / Gemini API key |
+| `GEMINI_LIVE_MODEL` | Default `gemini-3.8-live` |
+| `GOOGLE_MAPS_API_KEY` | Routes API + Places API (New) — required in both modes |
+| `MOCK_LATITUDE` / `MOCK_LONGITUDE` / `MOCK_LOCATION_ACCURACY_METERS` | Mock GPS only |
+| `GPS_SERIAL_PORT` / `GPS_BAUD_RATE` | Hardware GPS (defaults `/dev/serial0`, baud from `.env`) |
+| `GMAIL_ADDRESS` / `GMAIL_APP_PASSWORD` | Emergency email sender (Google App Password) |
+
+## Controls
+
+### Laptop (mock)
+
+| Input | Action |
+|-------|--------|
+| Hold **Space** | Talk (send mic to Gemini) |
+| **C** | Toggle camera |
+| **Up** / **Down** | Volume |
+| Hold **E** ~5s | Emergency alert |
+| Hold **C** + **Space** ~2s | Toggle setup mode (edit contacts on dashboard) |
+
+Ask “where am I?”, for directions, or for the nearest gas station to start
+guidance. In mock mode Iris simulates walking along the route.
+
+### Raspberry Pi (hardware)
 
 | Button | BCM GPIO | Physical pin |
 |--------|----------|--------------|
@@ -45,9 +78,32 @@ connecting its GPIO pin to ground:
 | Camera | 27 | 13 |
 | Volume up | 23 | 16 |
 | Volume down | 24 | 18 |
+| Emergency | 25 | 22 |
 
-Update the `*_BUTTON_GPIO` constants in `peripherals/hardware.py` if your
-wiring differs. Volume is software gain on playback (levels 0–10).
+Update `*_BUTTON_GPIO` in `peripherals/hardware.py` if your wiring differs.
+Hold **Camera + Talk** ~2s for setup mode. Hold **Emergency** ~5s to alert.
+
+## Dashboard and setup mode
+
+The monitoring site runs whenever Iris is on (`web_server.py`):
+
+- Live status (camera, recording, battery, location)
+- Emergency contacts (edit only in setup mode; max 5)
+- Accounts (admin vs viewer)
+- Saved recordings
+
+Contacts and status live under `data/` (gitignored): `contacts.json`,
+`status.json`, `recordings/`, etc.
+
+## Raspberry Pi hardware
+
+Hardware mode expects:
+
+- ALSA-default **mic** and **MAX98357A** I2S speaker
+- CSI **Camera Module 3 Wide** (Picamera2: `sudo apt install python3-picamera2`;
+  use a venv that can import system packages)
+- Optional **MAX17048** fuel gauge on I2C for battery % on the dashboard
+- **u-blox NEO-M8N** UART GPS
 
 ### NEO-M8N GPS (UART)
 
@@ -57,31 +113,47 @@ wiring differs. Volume is software gain on playback (levels 0–10).
 | GND | GND (physical pin 6) | |
 | TX | GPIO15 / RXD (physical pin 10) | Crossed TX/RX |
 | RX | GPIO14 / TXD (physical pin 8) | |
-| PPS | leave disconnected | Not used |
+| PPS | leave disconnected | Not used (keeps I2S free) |
 
-OS bring-up on Raspberry Pi OS Bookworm:
+OS bring-up (Raspberry Pi OS Bookworm):
 
 1. `sudo raspi-config` → Interface Options → Serial Port: **No** login shell,
    **Yes** serial hardware.
-2. In `/boot/firmware/config.txt`, ensure UART is enabled (`enable_uart=1`)
-   and free the PL011 if needed (`dtoverlay=disable-bt`).
+2. In `/boot/firmware/config.txt`: `enable_uart=1`; free the PL011 if needed
+   (`dtoverlay=disable-bt`).
 3. Remove `console=serial0,115200` from `/boot/firmware/cmdline.txt` if present.
-4. `sudo systemctl disable hciuart` when Bluetooth was holding the UART, then
-   reboot.
+4. `sudo systemctl disable hciuart` if Bluetooth held the UART, then reboot.
 5. Confirm `ls -l /dev/serial0` (usually → `/dev/ttyAMA0`).
-6. Place the active patch antenna with a clear sky view. A cold start can take
-   several minutes before the first valid fix.
+6. Place the antenna with a clear sky view; a cold start can take several minutes.
 
-Buttons on BCM 17/27 do not conflict with UART on GPIO 14/15. Leave PPS
-disconnected so MAX98357A I2S can keep using typical pins (often 18/19/21).
+Buttons on BCM 17/27 do not conflict with UART on GPIO 14/15. Configure ALSA
+defaults and the MAX98357A I2S overlay before `DEPLOYMENT_MODE=hardware`.
 
-On Raspberry Pi OS, install Picamera2 from the OS packages (`sudo apt install
-python3-picamera2`) and use a Python environment that can import system
-packages. Configure the Pi's ALSA default capture/playback devices and enable
-the MAX98357A I2S overlay before starting with `DEPLOYMENT_MODE=hardware`.
-
-Hardware mode does **not** load OpenCV to start peripherals or capture JPEG
-frames from the CSI camera (Picamera2 JPEG / Pillow). If you still use OpenCV
-elsewhere on the Pi (for example mock-mode webcam code) and see
-`libopenblas.so.0: cannot open shared object file`, install the runtime with
+Hardware mode does **not** need OpenCV for CSI capture (Picamera2 JPEG /
+Pillow). If OpenCV elsewhere fails with `libopenblas.so.0`, install
 `sudo apt install libopenblas0`.
+
+## Project layout
+
+| Path | Role |
+|------|------|
+| `main.py` | Entry point |
+| `gemini/` | Live session, tools, announcements, dashboard/status hooks |
+| `vision/` | Camera tool instruction and zoom/focus handlers |
+| `location/` | GPS, Places, Routes, turn-by-turn navigation |
+| `peripherals/` | Pi hardware and laptop mock drivers |
+| `recording.py` | Dashcam (ffmpeg / Pi camera + mic tap) |
+| `emergency_calls.py` | Gmail alert (+ optional Twilio call path) |
+| `web_server.py` | Local dashboard |
+| `assets/announce/` | Bundled “Recording started/saved” speech |
+| `tests/` | Unit tests |
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+## Audio / video notes
+
+Mock mode sends 16 kHz mono PCM mic audio and JPEG frames (at most one per
+second) to Gemini Live, and plays 24 kHz PCM on the laptop speaker. Keyboard
+hooks use `pynput` (may need accessibility permission on some OSes).
