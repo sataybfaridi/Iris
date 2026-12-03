@@ -116,7 +116,7 @@ class LiveServiceTests(unittest.IsolatedAsyncioTestCase):
         audio_queue = asyncio.Queue()
 
         with redirect_stdout(StringIO()) as output:
-            speaking = await gemini_service.handle_live_response(
+            speaking, muted = await gemini_service.handle_live_response(
                 response, peripherals, audio_queue
             )
 
@@ -126,6 +126,7 @@ class LiveServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(played)
         self.assertFalse(speaking)
+        self.assertFalse(muted)
         self.assertIn("Speaking", output.getvalue())
         self.assertIn("finished speaking", output.getvalue())
 
@@ -150,7 +151,7 @@ class LiveServiceTests(unittest.IsolatedAsyncioTestCase):
         )
 
         with redirect_stdout(StringIO()) as output:
-            speaking = await gemini_service.handle_live_response(
+            speaking, muted = await gemini_service.handle_live_response(
                 response,
                 SimpleNamespace(audio_output=FakeAudioOutput()),
                 audio_queue,
@@ -160,6 +161,7 @@ class LiveServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(audio_queue.empty())
         self.assertEqual(speaker_interrupts, [True])
         self.assertFalse(speaking)
+        self.assertFalse(muted)
         self.assertIn("Interrupted", output.getvalue())
 
     async def test_live_receiver_does_not_wait_for_speaker_playback(self) -> None:
@@ -391,9 +393,16 @@ class LiveServiceTests(unittest.IsolatedAsyncioTestCase):
                     raise end_of_session
                 yield SimpleNamespace(server_content=None)
 
-        async def handle(response, peripherals, audio_queue, speaking=False, model_idle=None):
+        async def handle(
+            response,
+            peripherals,
+            audio_queue,
+            speaking=False,
+            model_idle=None,
+            mute_model_audio=False,
+        ):
             handled_responses.append(response)
-            return speaking
+            return speaking, mute_model_audio
 
         with patch.object(gemini_service, "handle_live_response", new=handle):
             with self.assertRaisesRegex(ConnectionError, "Live connection ended"):

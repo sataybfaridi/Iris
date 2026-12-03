@@ -128,12 +128,12 @@ async def listen_for_emergency_hold(
 # ============================================================
 
 RECORDING_INSTRUCTION = (
-    "The device controls video recording by itself and announces the real "
-    "result out loud. You do NOT control recording and you do NOT know whether "
-    "it actually worked. Never claim that recording started, stopped, saved, or "
-    "failed, and never say things like 'okay, recording'. If the user asks to "
-    "start or stop recording, do not comment on the recording itself -- let the "
-    "device announce it."
+    "The device controls video recording by itself and announces only "
+    "'Recording started' or 'Recording saved' out loud. "
+    "If the user says start recording, stop recording, or stop the recording: "
+    "remain completely silent. Produce no spoken reply at all for that turn. "
+    "Do not acknowledge, explain, apologize, or mention recording, the camera, "
+    "or device controls. The device announcement is the only response."
 )
 
 
@@ -172,29 +172,57 @@ async def _announce(text: str) -> None:
             pass  # a missing TTS must never crash IRIS
 
 
-async def _maybe_handle_recording_command(text: str) -> None:
-    """Start/stop the dashcam when the user says so, and announce the TRUE
-    result in the device's own voice. The device is the source of truth --
-    Gemini is told not to claim anything about recording."""
+def _is_recording_command(text: str) -> bool:
+    """True when the user asked to start or stop dashcam recording."""
+    low = text.lower()
+    return (
+        "start recording" in low
+        or "stop recording" in low
+        or "stop the recording" in low
+    )
+
+
+async def _maybe_handle_recording_command(text: str) -> bool:
+    """Start/stop the dashcam when asked.
+
+    Returns True when this utterance was a recording command so Gemini's
+    spoken reply for the turn can be muted. Announces out loud only on a
+    successful start or stop.
+    """
+    if not _is_recording_command(text):
+        return False
+
     low = text.lower()
     if "start recording" in low:
         if recording.is_recording():
-            return
+            return True
         result = await asyncio.to_thread(recording.start_recording, "voice")
         print(f"[Recording] (voice) {result.get('message', result)}", flush=True)
         if result.get("status") == "started":
             await _announce("Recording started.")
-        else:
-            await _announce(result.get("message", "I couldn't start recording."))
-    elif "stop recording" in low or "stop the recording" in low:
-        if not recording.is_recording():
-            return
+        return True
+
+    if recording.is_recording():
         result = await asyncio.to_thread(recording.stop_recording)
         print(f"[Recording] (voice) {result.get('message', result)}", flush=True)
         if result.get("status") == "saved":
             await _announce("Recording saved.")
+    return True
+
+
+async def _mute_model_playback(
+    peripherals: CompanionPeripherals,
+    audio_queue: asyncio.Queue[AudioOutputFrame],
+) -> None:
+    """Drop queued Gemini audio and stop anything currently playing."""
+    while True:
+        try:
+            audio_queue.get_nowait()
+        except asyncio.QueueEmpty:
+            break
         else:
-            await _announce(result.get("message", "I couldn't save the recording."))
+            audio_queue.task_done()
+    await peripherals.audio_output.interrupt()
 
 
 # ============================================================
@@ -675,6 +703,7 @@ async def receive_live_events(
         state = VisionState()
     tool_tasks: set[asyncio.Task] = set()
     speaking = False
+    mute_model_audio = False
     while True:
         # The SDK receive iterator finishes after one complete model turn.
         # Start another iterator so the WebSocket remains ready for the next
@@ -701,12 +730,13 @@ async def receive_live_events(
                 task.add_done_callback(_finish_tool_task(tool_tasks))
                 continue
 
-            speaking = await handle_live_response(
+            speaking, mute_model_audio = await handle_live_response(
                 response,
                 peripherals,
                 audio_queue,
                 speaking=speaking,
                 model_idle=model_idle,
+                mute_model_audio=mute_model_audio,
             )
 
         if not received_response:
@@ -790,30 +820,37 @@ async def handle_live_response(
     audio_queue: asyncio.Queue[AudioOutputFrame],
     speaking: bool = False,
     model_idle: asyncio.Event | None = None,
-) -> bool:
-    """Queue PCM chunks, or flush queued/current audio on interruption."""
+    mute_model_audio: bool = False,
+) -> tuple[bool, bool]:
+    """Queue PCM chunks, or flush queued/current audio on interruption.
+
+    Returns (speaking, mute_model_audio). mute_model_audio stays True for the
+    rest of a turn after a start/stop-recording command so Gemini's reply is
+    discarded and only the device announcement is heard.
+    """
     server_content = response.server_content
     if server_content is None:
-        return speaking
+        return speaking, mute_model_audio
 
     heard = getattr(server_content, "input_transcription", None)
     if heard is not None and getattr(heard, "text", None):
         print(f"[You] {heard.text}", flush=True)
         # The device handles "start/stop recording" itself (not Gemini).
-        await _maybe_handle_recording_command(heard.text)
+        if await _maybe_handle_recording_command(heard.text):
+            mute_model_audio = True
+            await _mute_model_playback(peripherals, audio_queue)
+            speaking = False
+            if model_idle is not None:
+                model_idle.set()
     said = getattr(server_content, "output_transcription", None)
     if said is not None and getattr(said, "text", None):
-        print(f"[Iris] {said.text}", flush=True)
+        if mute_model_audio:
+            print(f"[Iris] (muted recording reply) {said.text}", flush=True)
+        else:
+            print(f"[Iris] {said.text}", flush=True)
 
     if server_content.interrupted:
-        while True:
-            try:
-                audio_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-            else:
-                audio_queue.task_done()
-        await peripherals.audio_output.interrupt()
+        await _mute_model_playback(peripherals, audio_queue)
         if speaking:
             print("[Live] Interrupted: stopped Gemini playback.", flush=True)
         speaking = False
@@ -838,6 +875,10 @@ async def handle_live_response(
             if not isinstance(inline_data.data, bytes):
                 raise TypeError("Gemini PCM audio data must be bytes.")
 
+            if mute_model_audio:
+                # Drop Gemini's spoken reply; the device already announced.
+                continue
+
             if not speaking:
                 print("[Live] Speaking: playing Gemini audio.", flush=True)
                 speaking = True
@@ -853,8 +894,9 @@ async def handle_live_response(
         # Always release waiters (nav cues) even for text-only / empty turns.
         if model_idle is not None:
             model_idle.set()
+        mute_model_audio = False
 
-    return speaking
+    return speaking, mute_model_audio
 
 
 # Told to Gemini at the start of every question, so it always knows if it
