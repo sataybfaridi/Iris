@@ -11,6 +11,13 @@ from interfaces import AudioOutputFrame
 
 
 class RecordingAnnounceTests(unittest.IsolatedAsyncioTestCase):
+    def test_bundled_recording_phrases_do_not_need_espeak(self) -> None:
+        with patch.object(gemini_service, "_resolve_espeak_bin", return_value=None):
+            started = gemini_service._synthesize_announcement_pcm("Recording started.")
+            saved = gemini_service._synthesize_announcement_pcm("Recording saved.")
+        self.assertGreater(len(started), 1000)
+        self.assertGreater(len(saved), 1000)
+
     async def test_start_recording_returns_announce_phrase(self) -> None:
         with (
             patch.object(recording, "is_recording", return_value=False),

@@ -5,6 +5,7 @@ import asyncio
 import io
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -197,8 +198,64 @@ def audioop_tomono(stereo_pcm: bytes) -> bytes:
     return mono.tobytes()
 
 
+_ESPEAK_CANDIDATES = ("espeak-ng", "espeak")
+_espeak_bin: str | None | bool = False  # False = not resolved yet
+
+# Fixed status lines ship as WAV so recording works without apt TTS.
+_ANNOUNCE_WAV_BY_TEXT = {
+    "Recording started.": "recording_started.wav",
+    "Recording saved.": "recording_saved.wav",
+}
+
+
+def _announce_assets_dir() -> str:
+    """Directory with pre-rendered announcement WAVs (repo assets/announce)."""
+    return os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "assets",
+        "announce",
+    )
+
+
+def _pcm_from_bundled_announce(text: str) -> bytes | None:
+    """Return 24 kHz mono PCM for a known phrase, or None if no asset."""
+    name = _ANNOUNCE_WAV_BY_TEXT.get(text)
+    if not name:
+        return None
+    path = os.path.join(_announce_assets_dir(), name)
+    if not os.path.isfile(path):
+        return None
+    with open(path, "rb") as handle:
+        return _wav_to_output_pcm(handle.read())
+
+
+def _resolve_espeak_bin() -> str | None:
+    """Return the first available espeak binary, or None if neither is installed."""
+    global _espeak_bin
+    if _espeak_bin is False:
+        found: str | None = None
+        for name in _ESPEAK_CANDIDATES:
+            path = shutil.which(name)
+            if path:
+                found = path
+                break
+        _espeak_bin = found
+    return _espeak_bin if isinstance(_espeak_bin, str) else None
+
+
+def _espeak_missing_hint() -> str:
+    return (
+        "No espeak TTS found (tried espeak-ng, espeak). "
+        "Install with: sudo apt install espeak-ng"
+    )
+
+
 def _synthesize_announcement_pcm(text: str) -> bytes:
-    """Render spoken text to 24 kHz mono PCM via espeak-ng (or macOS say)."""
+    """Render spoken text to 24 kHz mono PCM (bundled WAV, espeak, or macOS say)."""
+    bundled = _pcm_from_bundled_announce(text)
+    if bundled is not None:
+        return bundled
+
     if sys.platform == "darwin":
         with tempfile.NamedTemporaryFile(suffix=".aiff", delete=False) as handle:
             aiff_path = handle.name
@@ -225,9 +282,12 @@ def _synthesize_announcement_pcm(text: str) -> bytes:
                 except OSError:
                     pass
 
-    # Raspberry Pi / Linux: espeak-ng writes a WAV to stdout.
+    # Raspberry Pi / Linux: espeak writes a WAV to stdout.
+    espeak = _resolve_espeak_bin()
+    if not espeak:
+        raise FileNotFoundError(_espeak_missing_hint())
     result = subprocess.run(
-        ["espeak-ng", "--stdout", "-s", "150", text],
+        [espeak, "--stdout", "-s", "150", text],
         check=False,
         capture_output=True,
         timeout=20,
@@ -235,7 +295,8 @@ def _synthesize_announcement_pcm(text: str) -> bytes:
     if result.returncode != 0 or not result.stdout:
         detail = (result.stderr or b"").decode("utf-8", errors="replace")[:200]
         raise RuntimeError(
-            f"espeak-ng failed (code {result.returncode}): {detail or 'no audio'}"
+            f"{os.path.basename(espeak)} failed "
+            f"(code {result.returncode}): {detail or 'no audio'}"
         )
     return _wav_to_output_pcm(result.stdout)
 
@@ -287,7 +348,11 @@ async def _announce(
             if sys.platform == "darwin":
                 cmd = ["say", text]
             else:
-                cmd = ["espeak-ng", text]
+                espeak = _resolve_espeak_bin()
+                if not espeak:
+                    print(f"[Device] {_espeak_missing_hint()}", flush=True)
+                    return
+                cmd = [espeak, text]
             completed = await asyncio.to_thread(
                 subprocess.run,
                 cmd,
