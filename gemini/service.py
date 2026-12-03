@@ -2,11 +2,14 @@
 
 import array
 import asyncio
+import io
 import math
 import os
 import subprocess
 import sys
+import tempfile
 import time
+import wave
 import webbrowser
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -143,33 +146,164 @@ def _with_recording_note(instruction: str) -> str:
 
 
 # Announcements: speak one line at a time, dropping an exact repeat heard in the
-# last few seconds. macOS 'say' for the laptop; the Pi's TTS would go here.
+# last few seconds. Prefer Iris's speaker (PortAudio) so the Voice HAT is used
+# at the current volume; fall back to system TTS if needed.
 _announce_lock = asyncio.Lock()
 _announce_recent: dict[str, float] = {}
 _ANNOUNCE_REPEAT_GAP = 4.0
+_ANNOUNCE_MIN_VOLUME = 5  # keep status lines audible after volume-down taps
 
 
-async def _announce(text: str) -> None:
-    """Say something out loud (and print it), one voice at a time."""
+def _resample_mono_i16(pcm: bytes, src_hz: int, dst_hz: int) -> bytes:
+    """Nearest-neighbor resample of signed 16-bit mono PCM."""
+    if src_hz <= 0 or dst_hz <= 0 or src_hz == dst_hz or not pcm:
+        return pcm
+    samples = array.array("h")
+    samples.frombytes(pcm[: len(pcm) - (len(pcm) % 2)])
+    if not samples:
+        return b""
+    out = array.array("h")
+    last = len(samples) - 1
+    total = max(1, int(round(len(samples) * dst_hz / src_hz)))
+    for index in range(total):
+        src_index = min(last, index * src_hz // dst_hz)
+        out.append(samples[src_index])
+    return out.tobytes()
+
+
+def _wav_to_output_pcm(wav_bytes: bytes) -> bytes:
+    """Convert a WAV blob to 24 kHz mono PCM for AudioOutputFrame."""
+    with wave.open(io.BytesIO(wav_bytes), "rb") as handle:
+        channels = handle.getnchannels()
+        width = handle.getsampwidth()
+        rate = handle.getframerate()
+        frames = handle.readframes(handle.getnframes())
+    if width != 2:
+        raise ValueError(f"Announcement WAV must be 16-bit PCM, got width={width}.")
+    if channels == 2:
+        frames = audioop_tomono(frames)
+    elif channels != 1:
+        raise ValueError(f"Announcement WAV channels not supported: {channels}.")
+    return _resample_mono_i16(frames, rate, AUDIO_OUTPUT_SAMPLE_RATE_HZ)
+
+
+def audioop_tomono(stereo_pcm: bytes) -> bytes:
+    """Average stereo int16 frames into mono."""
+    samples = array.array("h")
+    samples.frombytes(stereo_pcm[: len(stereo_pcm) - (len(stereo_pcm) % 4)])
+    mono = array.array("h")
+    for index in range(0, len(samples) - 1, 2):
+        mono.append((samples[index] + samples[index + 1]) // 2)
+    return mono.tobytes()
+
+
+def _synthesize_announcement_pcm(text: str) -> bytes:
+    """Render spoken text to 24 kHz mono PCM via espeak-ng (or macOS say)."""
+    if sys.platform == "darwin":
+        with tempfile.NamedTemporaryFile(suffix=".aiff", delete=False) as handle:
+            aiff_path = handle.name
+        wav_path = aiff_path + ".wav"
+        try:
+            subprocess.run(
+                ["say", "-o", aiff_path, text],
+                check=True,
+                capture_output=True,
+                timeout=20,
+            )
+            subprocess.run(
+                ["afconvert", "-f", "WAVE", "-d", "LEI16", aiff_path, wav_path],
+                check=True,
+                capture_output=True,
+                timeout=20,
+            )
+            with open(wav_path, "rb") as handle:
+                return _wav_to_output_pcm(handle.read())
+        finally:
+            for path in (aiff_path, wav_path):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+    # Raspberry Pi / Linux: espeak-ng writes a WAV to stdout.
+    result = subprocess.run(
+        ["espeak-ng", "--stdout", "-s", "150", text],
+        check=False,
+        capture_output=True,
+        timeout=20,
+    )
+    if result.returncode != 0 or not result.stdout:
+        detail = (result.stderr or b"").decode("utf-8", errors="replace")[:200]
+        raise RuntimeError(
+            f"espeak-ng failed (code {result.returncode}): {detail or 'no audio'}"
+        )
+    return _wav_to_output_pcm(result.stdout)
+
+
+async def _announce(
+    text: str,
+    audio_output: AudioOutput | None = None,
+) -> None:
+    """Say something out loud (and print it), one voice at a time.
+
+    When audio_output is provided, play through Iris's speaker so the Voice HAT
+    and software volume are used. Otherwise fall back to system TTS.
+    """
     now = time.monotonic()
     if now - _announce_recent.get(text, 0.0) < _ANNOUNCE_REPEAT_GAP:
         return
     _announce_recent[text] = now
     print(f"[Device] {text}", flush=True)
     async with _announce_lock:
+        if audio_output is not None:
+            try:
+                # Free the ALSA device if Gemini still holds it, then play TTS
+                # through the same path as Live audio (volume-aware).
+                await audio_output.interrupt()
+                pcm = await asyncio.to_thread(_synthesize_announcement_pcm, text)
+                # Temporarily boost very low volume so status lines stay audible.
+                original = None
+                get_volume = getattr(audio_output, "get_volume", None)
+                adjust_volume = getattr(audio_output, "adjust_volume", None)
+                if callable(get_volume) and callable(adjust_volume):
+                    original = get_volume()
+                    if original < _ANNOUNCE_MIN_VOLUME:
+                        adjust_volume(_ANNOUNCE_MIN_VOLUME - original)
+                try:
+                    # Play in ~100 ms chunks at 24 kHz mono (4800 bytes).
+                    chunk = AUDIO_OUTPUT_SAMPLE_RATE_HZ * 2 // 10
+                    for offset in range(0, len(pcm), chunk):
+                        piece = pcm[offset : offset + chunk]
+                        if piece:
+                            await audio_output.play(AudioOutputFrame(pcm=piece))
+                finally:
+                    if original is not None and callable(adjust_volume):
+                        adjust_volume(original - get_volume())
+                return
+            except Exception as error:
+                print(f"[Device] Speaker announce failed: {error!r}", flush=True)
+
         try:
-            if sys.platform == "darwin":          # laptop: macOS built-in voice
+            if sys.platform == "darwin":
                 cmd = ["say", text]
-            else:                                  # Raspberry Pi / Linux
-                cmd = ["espeak-ng", text]          # sudo apt install espeak-ng
-            await asyncio.to_thread(
-                subprocess.run, cmd,
+            else:
+                cmd = ["espeak-ng", text]
+            completed = await asyncio.to_thread(
+                subprocess.run,
+                cmd,
                 check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=20,
             )
-        except Exception:
-            pass  # a missing TTS must never crash IRIS
+            if completed.returncode != 0:
+                detail = (completed.stderr or b"").decode("utf-8", errors="replace")
+                print(
+                    f"[Device] System TTS failed (code {completed.returncode}): "
+                    f"{detail[:200]}",
+                    flush=True,
+                )
+        except Exception as error:
+            print(f"[Device] System TTS unavailable: {error!r}", flush=True)
 
 
 def _is_recording_command(text: str) -> bool:
@@ -182,32 +316,31 @@ def _is_recording_command(text: str) -> bool:
     )
 
 
-async def _maybe_handle_recording_command(text: str) -> bool:
+async def _maybe_handle_recording_command(text: str) -> tuple[bool, str | None]:
     """Start/stop the dashcam when asked.
 
-    Returns True when this utterance was a recording command so Gemini's
-    spoken reply for the turn can be muted. Announces out loud only on a
-    successful start or stop.
+    Returns (handled, announcement). announcement is set only for a successful
+    start/stop so the caller can speak it on Iris's speaker after muting Gemini.
     """
     if not _is_recording_command(text):
-        return False
+        return False, None
 
     low = text.lower()
     if "start recording" in low:
         if recording.is_recording():
-            return True
+            return True, None
         result = await asyncio.to_thread(recording.start_recording, "voice")
         print(f"[Recording] (voice) {result.get('message', result)}", flush=True)
         if result.get("status") == "started":
-            await _announce("Recording started.")
-        return True
+            return True, "Recording started."
+        return True, None
 
     if recording.is_recording():
         result = await asyncio.to_thread(recording.stop_recording)
         print(f"[Recording] (voice) {result.get('message', result)}", flush=True)
         if result.get("status") == "saved":
-            await _announce("Recording saved.")
-    return True
+            return True, "Recording saved."
+    return True, None
 
 
 async def _mute_model_playback(
@@ -836,12 +969,16 @@ async def handle_live_response(
     if heard is not None and getattr(heard, "text", None):
         print(f"[You] {heard.text}", flush=True)
         # The device handles "start/stop recording" itself (not Gemini).
-        if await _maybe_handle_recording_command(heard.text):
+        handled, phrase = await _maybe_handle_recording_command(heard.text)
+        if handled:
             mute_model_audio = True
+            # Free the speaker first, then announce on Iris's Voice HAT path.
             await _mute_model_playback(peripherals, audio_queue)
             speaking = False
             if model_idle is not None:
                 model_idle.set()
+            if phrase:
+                await _announce(phrase, audio_output=peripherals.audio_output)
     said = getattr(server_content, "output_transcription", None)
     if said is not None and getattr(said, "text", None):
         if mute_model_audio:

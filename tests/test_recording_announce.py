@@ -11,12 +11,7 @@ from interfaces import AudioOutputFrame
 
 
 class RecordingAnnounceTests(unittest.IsolatedAsyncioTestCase):
-    async def test_start_recording_announces_only_on_success(self) -> None:
-        announcements: list[str] = []
-
-        async def announce(text: str) -> None:
-            announcements.append(text)
-
+    async def test_start_recording_returns_announce_phrase(self) -> None:
         with (
             patch.object(recording, "is_recording", return_value=False),
             patch.object(
@@ -24,21 +19,15 @@ class RecordingAnnounceTests(unittest.IsolatedAsyncioTestCase):
                 "start_recording",
                 return_value={"status": "started", "message": "Recording started."},
             ),
-            patch.object(gemini_service, "_announce", new=announce),
         ):
-            handled = await gemini_service._maybe_handle_recording_command(
+            handled, phrase = await gemini_service._maybe_handle_recording_command(
                 "Start recording."
             )
 
         self.assertTrue(handled)
-        self.assertEqual(announcements, ["Recording started."])
+        self.assertEqual(phrase, "Recording started.")
 
-    async def test_start_recording_failure_is_silent(self) -> None:
-        announcements: list[str] = []
-
-        async def announce(text: str) -> None:
-            announcements.append(text)
-
+    async def test_start_recording_failure_has_no_phrase(self) -> None:
         with (
             patch.object(recording, "is_recording", return_value=False),
             patch.object(
@@ -46,21 +35,15 @@ class RecordingAnnounceTests(unittest.IsolatedAsyncioTestCase):
                 "start_recording",
                 return_value={"status": "no_camera", "message": "Couldn't start."},
             ),
-            patch.object(gemini_service, "_announce", new=announce),
         ):
-            handled = await gemini_service._maybe_handle_recording_command(
+            handled, phrase = await gemini_service._maybe_handle_recording_command(
                 "start recording"
             )
 
         self.assertTrue(handled)
-        self.assertEqual(announcements, [])
+        self.assertIsNone(phrase)
 
-    async def test_stop_recording_announces_saved_only(self) -> None:
-        announcements: list[str] = []
-
-        async def announce(text: str) -> None:
-            announcements.append(text)
-
+    async def test_stop_recording_returns_saved_phrase(self) -> None:
         with (
             patch.object(recording, "is_recording", return_value=True),
             patch.object(
@@ -71,24 +54,36 @@ class RecordingAnnounceTests(unittest.IsolatedAsyncioTestCase):
                     "message": "Saved a 0:05 recording.",
                 },
             ),
-            patch.object(gemini_service, "_announce", new=announce),
         ):
-            handled = await gemini_service._maybe_handle_recording_command(
+            handled, phrase = await gemini_service._maybe_handle_recording_command(
                 "stop recording"
             )
 
         self.assertTrue(handled)
-        self.assertEqual(announcements, ["Recording saved."])
+        self.assertEqual(phrase, "Recording saved.")
 
-    async def test_recording_command_mutes_gemini_audio(self) -> None:
+    async def test_recording_command_mutes_then_announces_on_speaker(self) -> None:
         interrupts: list[bool] = []
+        played: list[bytes] = []
+        announcements: list[str] = []
 
         class FakeAudioOutput:
             async def play(self, frame) -> None:
-                raise AssertionError("Muted Gemini audio must not play.")
+                played.append(frame.pcm)
 
             async def interrupt(self) -> None:
                 interrupts.append(True)
+
+            def get_volume(self) -> int:
+                return 7
+
+            def adjust_volume(self, steps: int) -> int:
+                return 7
+
+        async def announce(text: str, audio_output=None) -> None:
+            announcements.append(text)
+            if audio_output is not None:
+                await audio_output.play(AudioOutputFrame(pcm=b"\x11\x11"))
 
         audio_queue = asyncio.Queue()
         audio_queue.put_nowait(AudioOutputFrame(pcm=b"\x01\x02"))
@@ -118,7 +113,7 @@ class RecordingAnnounceTests(unittest.IsolatedAsyncioTestCase):
                 "start_recording",
                 return_value={"status": "started", "message": "Recording started."},
             ),
-            patch.object(gemini_service, "_announce", new=AsyncMock()),
+            patch.object(gemini_service, "_announce", new=announce),
         ):
             speaking, muted = await gemini_service.handle_live_response(
                 response,
@@ -129,7 +124,9 @@ class RecordingAnnounceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(muted)
         self.assertFalse(speaking)
         self.assertTrue(audio_queue.empty())
-        self.assertEqual(interrupts, [True])
+        self.assertEqual(announcements, ["Recording started."])
+        self.assertEqual(played, [b"\x11\x11"])
+        self.assertGreaterEqual(len(interrupts), 1)
 
 
 if __name__ == "__main__":
